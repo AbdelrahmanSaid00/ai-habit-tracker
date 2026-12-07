@@ -29,6 +29,7 @@ def _require_genai() -> None:
 @dataclass(frozen=True)
 class ToolSpec:
     """Provider-agnostic schema describing a callable tool."""
+
     name: str
     description: str
     parameters: dict[str, Any]
@@ -37,6 +38,7 @@ class ToolSpec:
 @dataclass(frozen=True)
 class ToolCall:
     """A single tool invocation requested by the model."""
+
     name: str
     arguments: dict[str, Any]
     call_id: str | None = None
@@ -45,6 +47,7 @@ class ToolCall:
 @dataclass(frozen=True)
 class ChatMessage:
     """One turn in a conversation passed to the provider."""
+
     role: Literal["user", "assistant", "tool"]
     content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
@@ -55,6 +58,7 @@ class ChatMessage:
 @dataclass(frozen=True)
 class ProviderResponse:
     """Model output: either plain text, tool calls, or both."""
+
     text: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
 
@@ -65,6 +69,7 @@ class ProviderResponse:
 
 class AIProvider(Protocol):
     """Contract that both FakeProvider and real LLM providers implement."""
+
     async def generate(
         self,
         messages: Sequence[ChatMessage],
@@ -98,9 +103,7 @@ def _to_gemini_contents(messages: Sequence[ChatMessage]) -> list[types.Content]:
                 }
                 if tc.call_id is not None:
                     fc_kwargs["id"] = tc.call_id
-                parts.append(
-                    types.Part(function_call=types.FunctionCall(**fc_kwargs))
-                )
+                parts.append(types.Part(function_call=types.FunctionCall(**fc_kwargs)))
             if not parts and msg.content is not None:
                 parts.append(types.Part(text=msg.content))
             if parts:
@@ -126,8 +129,7 @@ def _to_gemini_contents(messages: Sequence[ChatMessage]) -> list[types.Content]:
                 and contents[-1].role == "user"
                 and contents[-1].parts
                 and all(
-                    getattr(p, "function_response", None) is not None
-                    for p in contents[-1].parts
+                    getattr(p, "function_response", None) is not None for p in contents[-1].parts
                 )
             ):
                 contents[-1] = types.Content(
@@ -211,9 +213,7 @@ class GeminiProvider:
             api_key = settings.GEMINI_API_KEY
 
         if not api_key or not api_key.strip():
-            raise ValueError(
-                "GEMINI_API_KEY is required to initialize GeminiProvider."
-            )
+            raise ValueError("GEMINI_API_KEY is required to initialize GeminiProvider.")
 
         _require_genai()
         self._model = model
@@ -234,11 +234,7 @@ class GeminiProvider:
         if gemini_tools:
             config_kwargs["tools"] = gemini_tools
 
-        config = (
-            types.GenerateContentConfig(**config_kwargs)
-            if config_kwargs
-            else None
-        )
+        config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
         response = await self._client.aio.models.generate_content(
             model=self._model,
@@ -250,6 +246,7 @@ class GeminiProvider:
 
 class FakeProvider:
     """In-memory scripted provider for offline development and tests."""
+
     def __init__(self, responses: Sequence[ProviderResponse]) -> None:
         self._responses: list[ProviderResponse] = list(responses)
         self.calls: list[dict[str, Any]] = []
@@ -280,9 +277,7 @@ async def generate_reply(
     provider: AIProvider | None = None,
 ) -> ProviderResponse:
     """Single async entry point for requesting a model turn."""
-    active_provider: AIProvider = (
-        provider if provider is not None else GeminiProvider()
-    )
+    active_provider: AIProvider = provider if provider is not None else GeminiProvider()
     return await active_provider.generate(
         messages=messages,
         tools=tools,

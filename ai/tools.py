@@ -1,11 +1,15 @@
-from typing import Any, Optional
+from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from ai.provider import ToolCall, ToolSpec
 from db.models import Habit
 from db.repository import HabitLogRepository, HabitRepository
 
+
 class _StrictToolArgs(BaseModel):
     """Base schema rejecting unknown keys (such as user_id or log_date)."""
+
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
 
 
@@ -20,13 +24,16 @@ class CreateHabitArgs(_StrictToolArgs):
     )
     frequency: dict[str, Any] = Field(
         ...,
-        description='Schedule object, e.g. {"type": "daily"} or {"type": "weekly", "days": ["mon", "wed"]}.',
+        description=(
+            'Schedule object, e.g. {"type": "daily"} '
+            'or {"type": "weekly", "days": ["mon", "wed"]}.'
+        ),
     )
     habit_type: dict[str, Any] = Field(
         ...,
         description='Habit type object, e.g. {"kind": "build"} or {"kind": "quit"}.',
     )
-    description: Optional[str] = Field(
+    description: str | None = Field(
         default=None,
         description="Optional extra details about the habit.",
     )
@@ -35,7 +42,7 @@ class CreateHabitArgs(_StrictToolArgs):
 class LogHabitArgs(_StrictToolArgs):
     habit_name: str = Field(..., min_length=1, description="Name of the user's habit to log.")
     achieved_value: float = Field(..., gt=0, description="Amount achieved (must be positive).")
-    notes: Optional[str] = Field(default=None, description="Optional note for this log entry.")
+    notes: str | None = Field(default=None, description="Optional note for this log entry.")
 
 
 class ListHabitsArgs(_StrictToolArgs):
@@ -118,8 +125,7 @@ class ToolExecutor:
         except ValidationError as exc:
             return {
                 "error": (
-                    f"Invalid arguments for '{tool_call.name}': "
-                    f"{_format_validation_error(exc)}"
+                    f"Invalid arguments for '{tool_call.name}': " f"{_format_validation_error(exc)}"
                 )
             }
 

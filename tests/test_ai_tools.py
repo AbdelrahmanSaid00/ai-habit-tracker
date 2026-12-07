@@ -1,3 +1,6 @@
+import ast
+from pathlib import Path
+
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -5,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from ai.provider import (
     ChatMessage,
     FakeProvider,
+    GeminiProvider,
     ProviderResponse,
     ToolCall,
     generate_reply,
@@ -273,3 +277,18 @@ async def test_user_id_can_never_be_passed_in_tool_call(session: AsyncSession):
         assert "user_id" in result["error"]
 
     assert await habit_repo.get_user_habits(victim.id) == []
+
+
+def test_provider_is_stateless_and_validates_api_key():
+    provider_path = Path(__file__).resolve().parent.parent / "ai" / "provider.py"
+    tree = ast.parse(provider_path.read_text(encoding="utf-8"))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "db" and not alias.name.startswith("db.")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module != "db" and not node.module.startswith("db.")
+
+    with pytest.raises(ValueError):
+        GeminiProvider(api_key="")

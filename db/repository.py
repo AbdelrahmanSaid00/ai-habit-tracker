@@ -1,10 +1,13 @@
-from typing import Optional, Sequence, Dict, Any
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
-from sqlalchemy.ext.asyncio import AsyncSession
+
 from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from db.models import User, Habit, HabitLog, Message
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.models import Habit, HabitLog, Message, User
 
 MUTABLE_HABIT_FIELDS = {"name", "description", "target_value", "unit", "frequency", "habit_type"}
 
@@ -17,7 +20,7 @@ class UserRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    async def get_by_telegram_id(self, telegram_chat_id: str) -> Optional[User]:
+    async def get_by_telegram_id(self, telegram_chat_id: str) -> User | None:
         stmt = select(User).where(User.telegram_chat_id == telegram_chat_id)
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -26,19 +29,16 @@ class UserRepository:
         self,
         telegram_chat_id: str,
         timezone: str = "UTC",
-        bio_context: Optional[str] = None,
+        bio_context: str | None = None,
     ) -> User:
         user = User(telegram_chat_id=telegram_chat_id, timezone=timezone, bio_context=bio_context)
         self.session.add(user)
         await self.session.flush()
         return user
 
-    async def update_bio(self, user_id: str, bio_context: str) -> Optional[User]:
+    async def update_bio(self, user_id: str, bio_context: str) -> User | None:
         stmt = (
-            update(User)
-            .where(User.id == user_id)
-            .values(bio_context=bio_context)
-            .returning(User)
+            update(User).where(User.id == user_id).values(bio_context=bio_context).returning(User)
         )
         result = await self.session.execute(stmt)
         await self.session.flush()
@@ -55,9 +55,9 @@ class HabitRepository:
         name: str,
         target_value: float,
         unit: str,
-        frequency: Dict[str, Any],
-        habit_type: Dict[str, Any],
-        description: Optional[str] = None,
+        frequency: dict[str, Any],
+        habit_type: dict[str, Any],
+        description: str | None = None,
     ) -> Habit:
         habit = Habit(
             user_id=user_id,
@@ -79,7 +79,7 @@ class HabitRepository:
         result = await self.session.execute(stmt)
         return result.scalars().all()
 
-    async def update(self, habit_id: str, user_id: str, **fields) -> Optional[Habit]:
+    async def update(self, habit_id: str, user_id: str, **fields) -> Habit | None:
         unknown = set(fields) - MUTABLE_HABIT_FIELDS
         if unknown:
             raise ValueError(f"not updatable: {sorted(unknown)}")
@@ -118,8 +118,8 @@ class HabitLogRepository:
         habit_id: str,
         user_id: str,
         achieved_value: float,
-        log_date: Optional[date] = None,
-        notes: Optional[str] = None,
+        log_date: date | None = None,
+        notes: str | None = None,
     ) -> HabitLog:
         habit_stmt = (
             select(Habit, User.timezone)
@@ -156,7 +156,7 @@ class HabitLogRepository:
 
     async def get_logs_by_date(
         self, habit_id: str, user_id: str, log_date: date
-    ) -> Optional[HabitLog]:
+    ) -> HabitLog | None:
         stmt = (
             select(HabitLog)
             .join(Habit, HabitLog.habit_id == Habit.id)
