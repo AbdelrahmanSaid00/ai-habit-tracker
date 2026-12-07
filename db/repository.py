@@ -1,5 +1,5 @@
 from typing import Optional, Sequence, Dict, Any
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
@@ -168,6 +168,37 @@ class HabitLogRepository:
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def get_logs_for_period(
+        self, habit_id: str, user_id: str, days: int
+    ) -> Sequence[HabitLog]:
+        if days < 1:
+            raise ValueError("days must be at least 1.")
+
+        habit_stmt = (
+            select(Habit, User.timezone)
+            .join(User, Habit.user_id == User.id)
+            .where(Habit.id == habit_id, Habit.user_id == user_id)
+        )
+        habit_row = (await self.session.execute(habit_stmt)).first()
+        if not habit_row:
+            raise ValueError("Habit not found or access denied.")
+
+        _, user_tz = habit_row
+        end_date = local_today(user_tz)
+        start_date = end_date - timedelta(days=days - 1)
+
+        stmt = (
+            select(HabitLog)
+            .where(
+                HabitLog.habit_id == habit_id,
+                HabitLog.log_date >= start_date,
+                HabitLog.log_date <= end_date,
+            )
+            .order_by(HabitLog.log_date.asc())
+        )
+        result = await self.session.execute(stmt)
+        return result.scalars().all()
 
 
 class MessageRepository:
