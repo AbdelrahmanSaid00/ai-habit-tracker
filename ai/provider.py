@@ -182,33 +182,6 @@ def _normalize_finish_reason(raw_reason: Any) -> str | None:
 
 def _non_stop_fallback_text(finish_reason: str) -> str:
     if finish_reason in _SAFETY_FINISH_REASONS:
-        return (
-            "I couldn't complete that request due to safety restrictions. " "Please try rephrasing."
-        )
-    if finish_reason == "MAX_TOKENS":
-        return (
-            "My response was cut off because it reached the length limit. "
-            "Please try again with a shorter request."
-        )
-    return f"I couldn't generate a complete response (reason: {finish_reason}). Please try again."
-
-
-_NORMAL_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
-_SAFETY_FINISH_REASONS = frozenset(
-    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "MODEL_ARMOR"}
-)
-
-
-def _normalize_finish_reason(raw_reason: Any) -> str | None:
-    if raw_reason is None:
-        return None
-    if hasattr(raw_reason, "name"):
-        return str(raw_reason.name)
-    return str(raw_reason)
-
-
-def _non_stop_fallback_text(finish_reason: str) -> str:
-    if finish_reason in _SAFETY_FINISH_REASONS:
         return "I couldn't complete that request due to safety restrictions. Please try rephrasing."
     if finish_reason == "MAX_TOKENS":
         return (
