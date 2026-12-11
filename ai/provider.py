@@ -53,6 +53,7 @@ class ChatMessage:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_name: str | None = None
     tool_result: dict[str, Any] | None = None
+    tool_call_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,7 @@ class ProviderResponse:
 
     text: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    finish_reason: str | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -120,6 +122,7 @@ def _to_gemini_contents(messages: Sequence[ChatMessage]) -> list[types.Content]:
 
             fr_part = types.Part(
                 function_response=types.FunctionResponse(
+                    id=msg.tool_call_id,
                     name=msg.tool_name,
                     response=response_payload,
                 )
@@ -163,13 +166,74 @@ def _to_gemini_tools(tools: Sequence[ToolSpec]) -> list[types.Tool]:
     ]
 
 
+_NORMAL_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
+_SAFETY_FINISH_REASONS = frozenset(
+    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "MODEL_ARMOR"}
+)
+
+
+def _normalize_finish_reason(raw_reason: Any) -> str | None:
+    if raw_reason is None:
+        return None
+    if hasattr(raw_reason, "name"):
+        return str(raw_reason.name)
+    return str(raw_reason)
+
+
+def _non_stop_fallback_text(finish_reason: str) -> str:
+    if finish_reason in _SAFETY_FINISH_REASONS:
+        return (
+            "I couldn't complete that request due to safety restrictions. " "Please try rephrasing."
+        )
+    if finish_reason == "MAX_TOKENS":
+        return (
+            "My response was cut off because it reached the length limit. "
+            "Please try again with a shorter request."
+        )
+    return f"I couldn't generate a complete response (reason: {finish_reason}). Please try again."
+
+
+_NORMAL_FINISH_REASONS = frozenset({"STOP", "FINISH_REASON_UNSPECIFIED"})
+_SAFETY_FINISH_REASONS = frozenset(
+    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "MODEL_ARMOR"}
+)
+
+
+def _normalize_finish_reason(raw_reason: Any) -> str | None:
+    if raw_reason is None:
+        return None
+    if hasattr(raw_reason, "name"):
+        return str(raw_reason.name)
+    return str(raw_reason)
+
+
+def _non_stop_fallback_text(finish_reason: str) -> str:
+    if finish_reason in _SAFETY_FINISH_REASONS:
+        return "I couldn't complete that request due to safety restrictions. Please try rephrasing."
+    if finish_reason == "MAX_TOKENS":
+        return (
+            "My response was cut off because it reached the length limit. "
+            "Please try again with a shorter request."
+        )
+    return f"I couldn't generate a complete response (reason: {finish_reason}). Please try again."
+
+
 def _parse_gemini_response(response: Any) -> ProviderResponse:
-    """Extract text and function_call parts safely without calling response.text."""
+    """Extract text, function_call parts, and finish_reason safely without calling response.text."""
     candidates = getattr(response, "candidates", None) or []
     if not candidates:
+        prompt_feedback = getattr(response, "prompt_feedback", None)
+        block_reason = _normalize_finish_reason(getattr(prompt_feedback, "block_reason", None))
+        if block_reason is not None:
+            return ProviderResponse(
+                text=_non_stop_fallback_text(block_reason),
+                finish_reason=block_reason,
+            )
         return ProviderResponse()
 
-    content = getattr(candidates[0], "content", None)
+    candidate = candidates[0]
+    finish_reason = _normalize_finish_reason(getattr(candidate, "finish_reason", None))
+    content = getattr(candidate, "content", None)
     parts = getattr(content, "parts", None) or []
 
     text_chunks: list[str] = []
@@ -196,7 +260,15 @@ def _parse_gemini_response(response: Any) -> ProviderResponse:
             )
 
     text = "".join(text_chunks) if text_chunks else None
-    return ProviderResponse(text=text, tool_calls=tool_calls)
+    if (
+        text is None
+        and not tool_calls
+        and finish_reason is not None
+        and finish_reason not in _NORMAL_FINISH_REASONS
+    ):
+        text = _non_stop_fallback_text(finish_reason)
+
+    return ProviderResponse(text=text, tool_calls=tool_calls, finish_reason=finish_reason)
 
 
 class GeminiProvider:
@@ -269,6 +341,17 @@ class FakeProvider:
         return self._responses.pop(0)
 
 
+_default_provider: GeminiProvider | None = None
+
+
+def _get_default_provider() -> GeminiProvider:
+    """Lazily initialize and cache the default GeminiProvider singleton."""
+    global _default_provider
+    if _default_provider is None:
+        _default_provider = GeminiProvider()
+    return _default_provider
+
+
 async def generate_reply(
     messages: Sequence[ChatMessage],
     tools: Sequence[ToolSpec] = (),
@@ -277,7 +360,7 @@ async def generate_reply(
     provider: AIProvider | None = None,
 ) -> ProviderResponse:
     """Single async entry point for requesting a model turn."""
-    active_provider: AIProvider = provider if provider is not None else GeminiProvider()
+    active_provider: AIProvider = provider if provider is not None else _get_default_provider()
     return await active_provider.generate(
         messages=messages,
         tools=tools,

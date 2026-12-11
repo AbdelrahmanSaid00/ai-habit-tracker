@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from google.genai import types
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ai.provider import (
@@ -11,6 +12,9 @@ from ai.provider import (
     GeminiProvider,
     ProviderResponse,
     ToolCall,
+    _parse_gemini_response,
+    _to_gemini_contents,
+    _to_gemini_tools,
     generate_reply,
 )
 from ai.tools import ToolExecutor, get_tool_specs
@@ -56,7 +60,14 @@ async def _run_turn(
         for tc in first.tool_calls:
             result = await executor.execute(tc, user_id=user_id)
             tool_results.append(result)
-            messages.append(ChatMessage(role="tool", tool_name=tc.name, tool_result=result))
+            messages.append(
+                ChatMessage(
+                    role="tool",
+                    tool_name=tc.name,
+                    tool_result=result,
+                    tool_call_id=tc.call_id,
+                )
+            )
         final = await generate_reply(messages, tools, provider=provider)
         return final, tool_results
 
@@ -292,3 +303,220 @@ def test_provider_is_stateless_and_validates_api_key():
 
     with pytest.raises(ValueError):
         GeminiProvider(api_key="")
+
+
+@pytest.mark.asyncio
+async def test_create_duplicate_habit_returns_error_without_second_row(session: AsyncSession):
+    user = await UserRepository(session).create("5001")
+    habit_repo = HabitRepository(session)
+    executor = ToolExecutor(habit_repo, HabitLogRepository(session))
+
+    first = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "Reading",
+                "target_value": 20,
+                "unit": "pages",
+                "frequency": {"type": "weekly", "days": ["mon", "wed", "fri"]},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert first["status"] == "created"
+
+    duplicate = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "  reading  ",
+                "target_value": 10,
+                "unit": "pages",
+                "frequency": {"type": "daily"},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert "error" in duplicate
+    assert "already have a habit named" in duplicate["error"]
+
+    habits = await habit_repo.get_user_habits(user.id, active_only=False)
+    assert len(habits) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_habit_rejects_junk_frequency_and_habit_type(session: AsyncSession):
+    user = await UserRepository(session).create("5002")
+    habit_repo = HabitRepository(session)
+    executor = ToolExecutor(habit_repo, HabitLogRepository(session))
+
+    bad_frequency = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "Hydrate",
+                "target_value": 2,
+                "unit": "liters",
+                "frequency": {"type": "hourly", "nonsense": [1, 2, 3]},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert "error" in bad_frequency
+    assert "Invalid arguments" in bad_frequency["error"]
+
+    bad_habit_type = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "Hydrate",
+                "target_value": 2,
+                "unit": "liters",
+                "frequency": {"type": "daily"},
+                "habit_type": {"kind": "banana"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert "error" in bad_habit_type
+    assert "Invalid arguments" in bad_habit_type["error"]
+
+    assert await habit_repo.get_user_habits(user.id, active_only=False) == []
+
+
+@pytest.mark.asyncio
+async def test_resolve_habit_blocks_reverse_containment_and_short_partial(session: AsyncSession):
+    user = await UserRepository(session).create("5003", timezone="Africa/Cairo")
+    habit_repo = HabitRepository(session)
+    log_repo = HabitLogRepository(session)
+    water = await habit_repo.create(user.id, "ماء", 3, "لتر", {"type": "daily"}, {"kind": "build"})
+    reading = await habit_repo.create(
+        user.id, "قراءة", 20, "صفحة", {"type": "daily"}, {"kind": "build"}
+    )
+    executor = ToolExecutor(habit_repo, log_repo)
+
+    reverse_result = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "ماء ورد", "achieved_value": 1}),
+        user_id=user.id,
+    )
+    assert "error" in reverse_result
+    assert "No habit named" in reverse_result["error"]
+    assert await log_repo.get_logs_for_period(water.id, user.id, days=7) == []
+
+    short_partial = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "قر", "achieved_value": 5}),
+        user_id=user.id,
+    )
+    assert "error" in short_partial
+    assert "No habit named" in short_partial["error"]
+    assert await log_repo.get_logs_for_period(reading.id, user.id, days=7) == []
+
+
+def test_gemini_translation_preserves_call_id_and_builds_strict_tools():
+    messages = [
+        ChatMessage(role="user", content="Create a reading habit"),
+        ChatMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(
+                    name="create_habit",
+                    arguments={
+                        "name": "Reading",
+                        "target_value": 20,
+                        "unit": "pages",
+                        "frequency": {"type": "daily"},
+                        "habit_type": {"kind": "build"},
+                    },
+                    call_id="call-abc-123",
+                )
+            ],
+        ),
+        ChatMessage(
+            role="tool",
+            tool_name="create_habit",
+            tool_result={"status": "created"},
+            tool_call_id="call-abc-123",
+        ),
+    ]
+
+    contents = _to_gemini_contents(messages)
+    assert len(contents) == 3
+    assert isinstance(contents[1], types.Content)
+    assert contents[1].role == "model"
+    assert contents[1].parts is not None
+    fn_call = contents[1].parts[0].function_call
+    assert fn_call is not None
+    assert fn_call.id == "call-abc-123"
+
+    assert isinstance(contents[2], types.Content)
+    assert contents[2].role == "user"
+    assert contents[2].parts is not None
+    fn_resp = contents[2].parts[0].function_response
+    assert fn_resp is not None
+    assert fn_resp.id == fn_call.id == "call-abc-123"
+    assert fn_resp.name == "create_habit"
+    assert fn_resp.response == {"status": "created"}
+
+    gemini_tools = _to_gemini_tools(get_tool_specs())
+    assert len(gemini_tools) == 1
+    assert isinstance(gemini_tools[0], types.Tool)
+    decls = gemini_tools[0].function_declarations
+    assert decls is not None
+    by_name = {d.name: d for d in decls}
+    assert "create_habit" in by_name
+    create_schema = by_name["create_habit"].parameters_json_schema
+    assert isinstance(create_schema, dict)
+    assert "frequency" in create_schema["properties"]
+    assert "habit_type" in create_schema["properties"]
+
+
+def test_parse_gemini_response_handles_non_stop_finish_reasons():
+    safety_resp = types.GenerateContentResponse(
+        candidates=[types.Candidate(finish_reason=types.FinishReason.SAFETY)]
+    )
+    parsed_safety = _parse_gemini_response(safety_resp)
+    assert parsed_safety.finish_reason == "SAFETY"
+    assert parsed_safety.text is not None
+    assert "safety" in parsed_safety.text.lower()
+    assert parsed_safety.tool_calls == []
+
+    truncated_resp = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.MAX_TOKENS,
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text="Partial answer...")],
+                ),
+            )
+        ]
+    )
+    parsed_truncated = _parse_gemini_response(truncated_resp)
+    assert parsed_truncated.finish_reason == "MAX_TOKENS"
+    assert parsed_truncated.text == "Partial answer..."
+
+    empty_max_tokens_resp = types.GenerateContentResponse(
+        candidates=[types.Candidate(finish_reason=types.FinishReason.MAX_TOKENS)]
+    )
+    parsed_empty_max = _parse_gemini_response(empty_max_tokens_resp)
+    assert parsed_empty_max.finish_reason == "MAX_TOKENS"
+    assert parsed_empty_max.text is not None
+    assert "length limit" in parsed_empty_max.text.lower()
+
+    normal_resp = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text="Done!")],
+                ),
+            )
+        ]
+    )
+    parsed_normal = _parse_gemini_response(normal_resp)
+    assert parsed_normal.finish_reason == "STOP"
+    assert parsed_normal.text == "Done!"

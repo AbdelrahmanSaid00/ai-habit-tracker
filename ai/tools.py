@@ -1,16 +1,39 @@
-from typing import Any
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import IntegrityError
 
 from ai.provider import ToolCall, ToolSpec
 from db.models import Habit
 from db.repository import HabitLogRepository, HabitRepository
+
+Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 class _StrictToolArgs(BaseModel):
     """Base schema rejecting unknown keys (such as user_id or log_date)."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+
+class DailyFrequency(_StrictToolArgs):
+    type: Literal["daily"]
+
+
+class WeeklyFrequency(_StrictToolArgs):
+    type: Literal["weekly"]
+    days: list[Weekday] = Field(
+        ...,
+        min_length=1,
+        description="Days of the week for the habit (e.g. ['mon', 'wed']).",
+    )
+
+
+Frequency = Annotated[DailyFrequency | WeeklyFrequency, Field(discriminator="type")]
+
+
+class HabitType(_StrictToolArgs):
+    kind: Literal["build", "quit"]
 
 
 class CreateHabitArgs(_StrictToolArgs):
@@ -22,14 +45,14 @@ class CreateHabitArgs(_StrictToolArgs):
         max_length=64,
         description="Unit of measurement (e.g., pages, liters, times, minutes).",
     )
-    frequency: dict[str, Any] = Field(
+    frequency: Frequency = Field(
         ...,
         description=(
             'Schedule object, e.g. {"type": "daily"} '
             'or {"type": "weekly", "days": ["mon", "wed"]}.'
         ),
     )
-    habit_type: dict[str, Any] = Field(
+    habit_type: HabitType = Field(
         ...,
         description='Habit type object, e.g. {"kind": "build"} or {"kind": "quit"}.',
     )
@@ -103,6 +126,10 @@ def _format_validation_error(exc: ValidationError) -> str:
     return "; ".join(details)
 
 
+class _ToolHandler(Protocol):
+    async def __call__(self, args: Any, *, user_id: str) -> dict[str, Any]: ...
+
+
 class ToolExecutor:
     """Validates model tool calls and dispatches them to repositories."""
 
@@ -113,11 +140,21 @@ class ToolExecutor:
     ) -> None:
         self._habit_repo = habit_repo
         self._habit_log_repo = habit_log_repo
+        self._handlers: dict[str, _ToolHandler] = {
+            "create_habit": self._create_habit,
+            "log_habit": self._log_habit,
+            "list_habits": self._list_habits,
+            "get_progress": self._get_progress,
+        }
 
     async def execute(self, tool_call: ToolCall, *, user_id: str) -> dict[str, Any]:
         entry = TOOL_REGISTRY.get(tool_call.name)
         if entry is None:
             return {"error": f"Unknown tool: '{tool_call.name}'."}
+
+        handler = self._handlers.get(tool_call.name)
+        if handler is None:
+            return {"error": f"Unhandled tool: '{tool_call.name}'."}
 
         _, schema_cls = entry
         try:
@@ -125,27 +162,24 @@ class ToolExecutor:
         except ValidationError as exc:
             return {
                 "error": (
-                    f"Invalid arguments for '{tool_call.name}': " f"{_format_validation_error(exc)}"
+                    f"Invalid arguments for '{tool_call.name}': {_format_validation_error(exc)}"
                 )
             }
 
         try:
-            if tool_call.name == "create_habit":
-                assert isinstance(args, CreateHabitArgs)
-                return await self._create_habit(args, user_id=user_id)
-            if tool_call.name == "log_habit":
-                assert isinstance(args, LogHabitArgs)
-                return await self._log_habit(args, user_id=user_id)
-            if tool_call.name == "list_habits":
-                assert isinstance(args, ListHabitsArgs)
-                return await self._list_habits(args, user_id=user_id)
-            if tool_call.name == "get_progress":
-                assert isinstance(args, GetProgressArgs)
-                return await self._get_progress(args, user_id=user_id)
+            return await handler(args, user_id=user_id)
         except ValueError as exc:
             return {"error": str(exc)}
-
-        return {"error": f"Unhandled tool: '{tool_call.name}'."}
+        except IntegrityError:
+            session = getattr(self._habit_repo, "session", None)
+            if session is not None:
+                await session.rollback()
+            return {
+                "error": (
+                    f"Could not complete '{tool_call.name}' due to a data conflict "
+                    "(for example, a duplicate habit name)."
+                )
+            }
 
     async def _resolve_habit(
         self,
@@ -160,28 +194,39 @@ class ToolExecutor:
         exact = [h for h in habits if h.name.strip().casefold() == query]
         if len(exact) == 1:
             return exact[0], None
-
-        partial = [
-            h
-            for h in habits
-            if query in h.name.strip().casefold() or h.name.strip().casefold() in query
-        ]
-        if len(partial) == 1:
-            return partial[0], None
-        if len(partial) > 1:
-            names = ", ".join(h.name for h in partial)
+        if len(exact) > 1:
+            names = ", ".join(h.name for h in exact)
             return None, f"Multiple habits match '{habit_name}': {names}. Please clarify which one."
+
+        if len(query) >= 3:
+            partial = [h for h in habits if query in h.name.strip().casefold()]
+            if len(partial) == 1:
+                return partial[0], None
+            if len(partial) > 1:
+                names = ", ".join(h.name for h in partial)
+                return (
+                    None,
+                    f"Multiple habits match '{habit_name}': {names}. Please clarify which one.",
+                )
 
         return None, f"No habit named '{habit_name}' found for this user."
 
     async def _create_habit(self, args: CreateHabitArgs, *, user_id: str) -> dict[str, Any]:
+        existing_habits = await self._habit_repo.get_user_habits(
+            user_id=user_id,
+            active_only=False,
+        )
+        normalized_name = args.name.strip().casefold()
+        if any(h.name.strip().casefold() == normalized_name for h in existing_habits):
+            return {"error": f"You already have a habit named '{args.name}'."}
+
         habit = await self._habit_repo.create(
             user_id=user_id,
             name=args.name,
             target_value=args.target_value,
             unit=args.unit,
-            frequency=args.frequency,
-            habit_type=args.habit_type,
+            frequency=args.frequency.model_dump(),
+            habit_type=args.habit_type.model_dump(),
             description=args.description,
         )
         return {
