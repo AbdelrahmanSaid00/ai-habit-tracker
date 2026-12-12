@@ -1,6 +1,9 @@
+import asyncio
+import re
+import unicodedata
 from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.exc import IntegrityError
 
 from ai.provider import ToolCall, ToolSpec
@@ -8,6 +11,39 @@ from db.models import Habit
 from db.repository import HabitLogRepository, HabitRepository
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+_ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u0652\u0670\u0640]")
+_ARABIC_TRANSLATION = str.maketrans(
+    {
+        "\u0623": "\u0627",  # أ -> ا
+        "\u0625": "\u0627",  # إ -> ا
+        "\u0622": "\u0627",  # آ -> ا
+        "\u0671": "\u0627",  # ٱ -> ا
+        "\u0649": "\u064a",  # ى -> ي
+        "\u0629": "\u0647",  # ة -> ه
+    }
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf"})
+
+
+def _fold(s: str) -> str:
+    """Fold Arabic and Latin orthographic variants into a canonical comparison key."""
+    text = unicodedata.normalize("NFKC", s)
+    text = "".join(
+        ch for ch in text if unicodedata.category(ch) not in _FORBIDDEN_UNICODE_CATEGORIES
+    )
+    text = _ARABIC_DIACRITICS_RE.sub("", text)
+    text = text.translate(_ARABIC_TRANSLATION)
+    return _WHITESPACE_RE.sub(" ", text).strip().casefold()
+
+
+def _reject_control_chars(value: Any) -> Any:
+    if isinstance(value, str) and any(
+        unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in value
+    ):
+        raise ValueError("String must not contain control or format characters.")
+    return value
 
 
 class _StrictToolArgs(BaseModel):
@@ -61,11 +97,28 @@ class CreateHabitArgs(_StrictToolArgs):
         description="Optional extra details about the habit.",
     )
 
+    @field_validator("name", "unit", "description", mode="before")
+    @classmethod
+    def _validate_strings(cls, value: Any) -> Any:
+        return _reject_control_chars(value)
+
+    @field_validator("name")
+    @classmethod
+    def _require_non_empty_folded_name(cls, value: str) -> str:
+        if not _fold(value):
+            raise ValueError("Habit name must contain readable characters.")
+        return value
+
 
 class LogHabitArgs(_StrictToolArgs):
     habit_name: str = Field(..., min_length=1, description="Name of the user's habit to log.")
     achieved_value: float = Field(..., gt=0, description="Amount achieved (must be positive).")
     notes: str | None = Field(default=None, description="Optional note for this log entry.")
+
+    @field_validator("habit_name", "notes", mode="before")
+    @classmethod
+    def _validate_strings(cls, value: Any) -> Any:
+        return _reject_control_chars(value)
 
 
 class ListHabitsArgs(_StrictToolArgs):
@@ -83,6 +136,11 @@ class GetProgressArgs(_StrictToolArgs):
         le=365,
         description="Number of recent days (including today) to include.",
     )
+
+    @field_validator("habit_name", mode="before")
+    @classmethod
+    def _validate_strings(cls, value: Any) -> Any:
+        return _reject_control_chars(value)
 
 
 TOOL_REGISTRY: dict[str, tuple[str, type[BaseModel]]] = {
@@ -140,6 +198,7 @@ class ToolExecutor:
     ) -> None:
         self._habit_repo = habit_repo
         self._habit_log_repo = habit_log_repo
+        self._lock = asyncio.Lock()
         self._handlers: dict[str, _ToolHandler] = {
             "create_habit": self._create_habit,
             "log_habit": self._log_habit,
@@ -166,20 +225,21 @@ class ToolExecutor:
                 )
             }
 
-        try:
-            return await handler(args, user_id=user_id)
-        except ValueError as exc:
-            return {"error": str(exc)}
-        except IntegrityError:
-            session = getattr(self._habit_repo, "session", None)
-            if session is not None:
-                await session.rollback()
-            return {
-                "error": (
-                    f"Could not complete '{tool_call.name}' due to a data conflict "
-                    "(for example, a duplicate habit name)."
-                )
-            }
+        async with self._lock:
+            try:
+                return await handler(args, user_id=user_id)
+            except ValueError as exc:
+                return {"error": str(exc)}
+            except IntegrityError:
+                session = getattr(self._habit_repo, "session", None)
+                if session is not None:
+                    await session.rollback()
+                return {
+                    "error": (
+                        f"Could not complete '{tool_call.name}' due to a data conflict "
+                        "(for example, a duplicate habit name)."
+                    )
+                }
 
     async def _resolve_habit(
         self,
@@ -189,24 +249,22 @@ class ToolExecutor:
         active_only: bool = True,
     ) -> tuple[Habit | None, str | None]:
         habits = await self._habit_repo.get_user_habits(user_id=user_id, active_only=active_only)
-        query = habit_name.strip().casefold()
+        folded_query = _fold(habit_name)
 
-        exact = [h for h in habits if h.name.strip().casefold() == query]
+        exact = [h for h in habits if _fold(h.name) == folded_query]
         if len(exact) == 1:
             return exact[0], None
         if len(exact) > 1:
             names = ", ".join(h.name for h in exact)
             return None, f"Multiple habits match '{habit_name}': {names}. Please clarify which one."
 
-        if len(query) >= 3:
-            partial = [h for h in habits if query in h.name.strip().casefold()]
-            if len(partial) == 1:
-                return partial[0], None
-            if len(partial) > 1:
-                names = ", ".join(h.name for h in partial)
+        if len(folded_query) >= 3:
+            candidates = [h for h in habits if folded_query in _fold(h.name)]
+            if candidates:
+                names = ", ".join(h.name for h in candidates)
                 return (
                     None,
-                    f"Multiple habits match '{habit_name}': {names}. Please clarify which one.",
+                    f"No exact habit named '{habit_name}'. Closest: {names}. Ask the user which one.",
                 )
 
         return None, f"No habit named '{habit_name}' found for this user."
@@ -216,8 +274,8 @@ class ToolExecutor:
             user_id=user_id,
             active_only=False,
         )
-        normalized_name = args.name.strip().casefold()
-        if any(h.name.strip().casefold() == normalized_name for h in existing_habits):
+        normalized_name = _fold(args.name)
+        if any(_fold(h.name) == normalized_name for h in existing_habits):
             return {"error": f"You already have a habit named '{args.name}'."}
 
         habit = await self._habit_repo.create(

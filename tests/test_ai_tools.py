@@ -1,4 +1,5 @@
 import ast
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -116,7 +117,7 @@ async def test_log_habit_tool_and_same_day_merge(session: AsyncSession):
     user = await UserRepository(session).create("1002", timezone="Africa/Cairo")
     habit_repo = HabitRepository(session)
     log_repo = HabitLogRepository(session)
-    await habit_repo.create(
+    habit = await habit_repo.create(
         user_id=user.id,
         name="صلاة الفجر",
         target_value=1,
@@ -126,6 +127,7 @@ async def test_log_habit_tool_and_same_day_merge(session: AsyncSession):
     )
     executor = ToolExecutor(habit_repo, log_repo)
 
+    # Partial name suggests the closest habit without logging silently.
     provider = FakeProvider(
         [
             ProviderResponse(
@@ -136,16 +138,41 @@ async def test_log_habit_tool_and_same_day_merge(session: AsyncSession):
                     )
                 ]
             ),
+            ProviderResponse(text="قصدك عادة صلاة الفجر؟"),
+        ]
+    )
+    reply, results = await _run_turn(provider, executor, user.id, "صليت الفجر النهاردة")
+    assert "error" in results[0]
+    assert "Closest: صلاة الفجر" in results[0]["error"]
+    assert reply.text == "قصدك عادة صلاة الفجر؟"
+    assert await log_repo.get_logs_for_period(habit.id, user.id, days=7) == []
+
+    # Exact name logs and merges on the same day.
+    exact_provider = FakeProvider(
+        [
+            ProviderResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="log_habit",
+                        arguments={"habit_name": "صلاة الفجر", "achieved_value": 1},
+                    )
+                ]
+            ),
             ProviderResponse(text="تقبل الله! سجلتلك صلاة الفجر النهاردة."),
         ]
     )
-
-    reply, results = await _run_turn(provider, executor, user.id, "صليت الفجر النهاردة")
-
+    reply, results = await _run_turn(exact_provider, executor, user.id, "أيوه صلاة الفجر")
     assert results[0]["status"] == "logged"
     assert results[0]["habit"] == "صلاة الفجر"
     assert results[0]["achieved_value"] == 1
     assert reply.text == "تقبل الله! سجلتلك صلاة الفجر النهاردة."
+
+    second_log = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "صلاة الفجر", "achieved_value": 1}),
+        user_id=user.id,
+    )
+    assert second_log["status"] == "logged"
+    assert second_log["achieved_value"] == 2
 
 
 @pytest.mark.asyncio
@@ -520,3 +547,195 @@ def test_parse_gemini_response_handles_non_stop_finish_reasons():
     parsed_normal = _parse_gemini_response(normal_resp)
     assert parsed_normal.finish_reason == "STOP"
     assert parsed_normal.text == "Done!"
+
+
+@pytest.mark.asyncio
+async def test_partial_match_never_silently_logs(session: AsyncSession):
+    user = await UserRepository(session).create("6001", timezone="Africa/Cairo")
+    habit_repo = HabitRepository(session)
+    log_repo = HabitLogRepository(session)
+    rose_water = await habit_repo.create(
+        user.id, "ماء ورد", 1, "كوب", {"type": "daily"}, {"kind": "build"}
+    )
+    morning_sport = await habit_repo.create(
+        user.id, "رياضة الصباح", 30, "دقيقة", {"type": "daily"}, {"kind": "build"}
+    )
+    evening_sport = await habit_repo.create(
+        user.id, "رياضة المساء", 30, "دقيقة", {"type": "daily"}, {"kind": "build"}
+    )
+    executor = ToolExecutor(habit_repo, log_repo)
+
+    single = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "ماء", "achieved_value": 1}),
+        user_id=user.id,
+    )
+    assert "error" in single
+    assert "No exact habit named 'ماء'" in single["error"]
+    assert "Closest: ماء ورد" in single["error"]
+    assert await log_repo.get_logs_for_period(rose_water.id, user.id, days=7) == []
+
+    multi = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "رياضة", "achieved_value": 20}),
+        user_id=user.id,
+    )
+    assert "error" in multi
+    assert "No exact habit named 'رياضة'" in multi["error"]
+    assert "رياضة الصباح" in multi["error"]
+    assert "رياضة المساء" in multi["error"]
+    assert await log_repo.get_logs_for_period(morning_sport.id, user.id, days=7) == []
+    assert await log_repo.get_logs_for_period(evening_sport.id, user.id, days=7) == []
+
+
+@pytest.mark.asyncio
+async def test_arabic_orthographic_folding(session: AsyncSession):
+    user = await UserRepository(session).create("6002", timezone="Africa/Cairo")
+    habit_repo = HabitRepository(session)
+    log_repo = HabitLogRepository(session)
+    executor = ToolExecutor(habit_repo, log_repo)
+
+    created_reading = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "قراءة",
+                "target_value": 20,
+                "unit": "صفحة",
+                "frequency": {"type": "daily"},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert created_reading["status"] == "created"
+
+    created_fajr = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "صلاة الفجر",
+                "target_value": 1,
+                "unit": "مرة",
+                "frequency": {"type": "daily"},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert created_fajr["status"] == "created"
+
+    log_reading_1 = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "قراءه", "achieved_value": 10}),
+        user_id=user.id,
+    )
+    assert log_reading_1["status"] == "logged"
+    assert log_reading_1["habit"] == "قراءة"
+
+    log_reading_2 = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "قِراءة", "achieved_value": 5}),
+        user_id=user.id,
+    )
+    assert log_reading_2["status"] == "logged"
+    assert log_reading_2["achieved_value"] == 15
+
+    log_fajr_1 = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "صلاه الفجر", "achieved_value": 1}),
+        user_id=user.id,
+    )
+    assert log_fajr_1["status"] == "logged"
+    assert log_fajr_1["habit"] == "صلاة الفجر"
+
+    log_fajr_2 = await executor.execute(
+        ToolCall(name="log_habit", arguments={"habit_name": "صلاة  الفجر", "achieved_value": 1}),
+        user_id=user.id,
+    )
+    assert log_fajr_2["status"] == "logged"
+    assert log_fajr_2["achieved_value"] == 2
+
+    duplicate = await executor.execute(
+        ToolCall(
+            name="create_habit",
+            arguments={
+                "name": "قراءه",
+                "target_value": 15,
+                "unit": "صفحة",
+                "frequency": {"type": "daily"},
+                "habit_type": {"kind": "build"},
+            },
+        ),
+        user_id=user.id,
+    )
+    assert "error" in duplicate
+    assert "already have a habit named" in duplicate["error"]
+    assert len(await habit_repo.get_user_habits(user.id, active_only=False)) == 2
+
+
+@pytest.mark.asyncio
+async def test_create_habit_rejects_control_and_format_characters(session: AsyncSession):
+    user = await UserRepository(session).create("6003")
+    habit_repo = HabitRepository(session)
+    executor = ToolExecutor(habit_repo, HabitLogRepository(session))
+
+    for bad_name in ("قراءة\x00x", "\u202e evil"):
+        result = await executor.execute(
+            ToolCall(
+                name="create_habit",
+                arguments={
+                    "name": bad_name,
+                    "target_value": 10,
+                    "unit": "pages",
+                    "frequency": {"type": "daily"},
+                    "habit_type": {"kind": "build"},
+                },
+            ),
+            user_id=user.id,
+        )
+        assert "error" in result
+        assert "Invalid arguments" in result["error"]
+
+    assert await habit_repo.get_user_habits(user.id, active_only=False) == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tool_execution_on_shared_session(session: AsyncSession):
+    user = await UserRepository(session).create("6004", timezone="Africa/Cairo")
+    habit_repo = HabitRepository(session)
+    log_repo = HabitLogRepository(session)
+    executor = ToolExecutor(habit_repo, log_repo)
+
+    create_calls = [
+        executor.execute(
+            ToolCall(
+                name="create_habit",
+                arguments={
+                    "name": f"Habit {i}",
+                    "target_value": 10,
+                    "unit": "mins",
+                    "frequency": {"type": "daily"},
+                    "habit_type": {"kind": "build"},
+                },
+            ),
+            user_id=user.id,
+        )
+        for i in range(5)
+    ]
+    create_results = await asyncio.gather(*create_calls)
+    assert all(r.get("status") == "created" for r in create_results)
+
+    log_calls = [
+        executor.execute(
+            ToolCall(
+                name="log_habit",
+                arguments={"habit_name": "Habit 0", "achieved_value": 2},
+            ),
+            user_id=user.id,
+        )
+        for _ in range(5)
+    ]
+    log_results = await asyncio.gather(*log_calls)
+    assert all(r.get("status") == "logged" for r in log_results)
+
+    progress = await executor.execute(
+        ToolCall(name="get_progress", arguments={"habit_name": "Habit 0", "days": 7}),
+        user_id=user.id,
+    )
+    assert progress["total_achieved"] == 10
