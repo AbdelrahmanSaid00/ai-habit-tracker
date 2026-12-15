@@ -3,7 +3,9 @@ import logging
 import sys
 
 from aiogram import Bot, Dispatcher
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ai.provider import AIProvider
 from bot.handlers import router as handlers_router
 from bot.middleware import AllowlistMiddleware, DbSessionMiddleware, PerChatLockMiddleware
 from config import settings
@@ -12,12 +14,19 @@ from db import connection as db_connection
 logger = logging.getLogger(__name__)
 
 
-def build_dispatcher() -> Dispatcher:
+def build_dispatcher(
+    *,
+    allowed_chat_ids: set[int] | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    provider: AIProvider | None = None,
+) -> Dispatcher:
     """Create the Dispatcher with middlewares registered in strict outer order."""
     dp = Dispatcher()
-    dp.message.outer_middleware(AllowlistMiddleware())
+    if provider is not None:
+        dp["provider"] = provider
+    dp.message.outer_middleware(AllowlistMiddleware(allowed_chat_ids=allowed_chat_ids))
     dp.message.outer_middleware(PerChatLockMiddleware())
-    dp.message.outer_middleware(DbSessionMiddleware())
+    dp.message.outer_middleware(DbSessionMiddleware(session_factory=session_factory))
     dp.include_router(handlers_router)
     return dp
 
@@ -60,4 +69,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

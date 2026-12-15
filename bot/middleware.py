@@ -97,4 +97,3 @@ class DbSessionMiddleware(BaseMiddleware):
             raise
         finally:
             await session.close()
-
