@@ -42,6 +42,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     call_id: str | None = None
+    thought_signature: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,10 @@ def _to_gemini_contents(messages: Sequence[ChatMessage]) -> list[types.Content]:
                 }
                 if tc.call_id is not None:
                     fc_kwargs["id"] = tc.call_id
-                parts.append(types.Part(function_call=types.FunctionCall(**fc_kwargs)))
+                part_kwargs: dict[str, Any] = {"function_call": types.FunctionCall(**fc_kwargs)}
+                if tc.thought_signature is not None:
+                    part_kwargs["thought_signature"] = tc.thought_signature
+                parts.append(types.Part(**part_kwargs))
             if not parts and msg.content is not None:
                 parts.append(types.Part(text=msg.content))
             if parts:
@@ -229,6 +233,7 @@ def _parse_gemini_response(response: Any) -> ProviderResponse:
                     name=function_call.name,
                     arguments=arguments,
                     call_id=getattr(function_call, "id", None),
+                    thought_signature=getattr(part, "thought_signature", None),
                 )
             )
 
