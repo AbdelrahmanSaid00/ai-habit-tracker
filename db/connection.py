@@ -1,19 +1,52 @@
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from collections.abc import AsyncIterator
+
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import DeclarativeBase
+
 from config import settings
 
-engine = create_async_engine(settings.DATABASE_URL , echo = False)
+_engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
 
-AsyncSessionLocal = async_sessionmaker (
-    bind=engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False,
-)
 
 class Base(DeclarativeBase):
     pass
 
-async def get_db_session():
+
+def get_engine() -> AsyncEngine:
+    """Lazily create and cache the async SQLAlchemy engine."""
+    global _engine
+    if _engine is None:
+        if not settings.DATABASE_URL.strip():
+            raise ValueError("DATABASE_URL must be configured before creating a database engine.")
+        _engine = create_async_engine(settings.DATABASE_URL, echo=False)
+    return _engine
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Lazily create and cache the async session factory."""
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(
+            bind=get_engine(),
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+    return _session_factory
+
+
+def AsyncSessionLocal() -> AsyncSession:
+    """Create an AsyncSession using the lazily initialized session factory."""
+    return get_session_factory()()
+
+
+async def get_db_session() -> AsyncIterator[AsyncSession]:
+    """Yield an async database session from the lazy session factory."""
     async with AsyncSessionLocal() as session:
         yield session
