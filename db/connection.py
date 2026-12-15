@@ -50,3 +50,12 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
     """Yield an async database session from the lazy session factory."""
     async with AsyncSessionLocal() as session:
         yield session
+
+
+async def dispose_engine() -> None:
+    """Dispose and reset the cached engine and session factory if initialized."""
+    global _engine, _session_factory
+    if _engine is not None:
+        await _engine.dispose()
+        _engine = None
+    _session_factory = None

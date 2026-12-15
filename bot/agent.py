@@ -122,6 +122,12 @@ async def run_agent_turn(
             return FALLBACK_PROVIDER_ERROR
 
         if not response.tool_calls:
+            if (
+                response.finish_reason is not None
+                and response.finish_reason not in _NORMAL_FINISH_REASONS
+            ):
+                await session.rollback()
+                return _resolve_final_text(response, uid)
             final_reply = _resolve_final_text(response, uid)
             break
 

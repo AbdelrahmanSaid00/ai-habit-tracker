@@ -9,7 +9,7 @@ from ai.provider import AIProvider
 from bot.handlers import router as handlers_router
 from bot.middleware import AllowlistMiddleware, DbSessionMiddleware, PerChatLockMiddleware
 from config import settings
-from db import connection as db_connection
+from db.connection import dispose_engine
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +44,7 @@ async def run_bot() -> None:
         await dp.start_polling(bot)
     finally:
         await bot.session.close()
-        if db_connection._engine is not None:
-            await db_connection._engine.dispose()
+        await dispose_engine()
         logger.info("Bot shutdown complete.")
 
 

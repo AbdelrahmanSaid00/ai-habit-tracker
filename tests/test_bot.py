@@ -14,8 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from ai.provider import FakeProvider, ProviderResponse, ToolCall
 from bot.agent import (
+    FALLBACK_EMPTY_RESPONSE,
     FALLBACK_ITERATION_CAP,
+    FALLBACK_MAX_TOKENS,
+    FALLBACK_PROVIDER_ERROR,
     FALLBACK_RATE_LIMIT,
+    FALLBACK_SAFETY,
     FALLBACK_TIMEOUT,
     MAX_TOOL_ITERATIONS,
     run_agent_turn,
@@ -523,3 +527,192 @@ def test_bot_main_exits_cleanly_without_secrets(tmp_path: Path):
     assert len(stderr_lines) == 1
     assert "Traceback" not in proc.stderr
     assert "TELEGRAM_BOT_TOKEN" in stderr_lines[0]
+
+
+@pytest.mark.asyncio
+async def test_safety_finish_reason_rolls_back_and_returns_fallback(session: AsyncSession):
+    user = await UserRepository(session).create("20001", timezone="Africa/Cairo")
+    await session.commit()
+    user_id = user.id
+
+    provider = FakeProvider(
+        [
+            ProviderResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="create_habit",
+                        arguments={
+                            "name": "قراءة",
+                            "target_value": 15,
+                            "unit": "صفحة",
+                            "frequency": {"type": "daily"},
+                            "habit_type": {"kind": "build"},
+                        },
+                        call_id="call-safety-1",
+                    )
+                ]
+            ),
+            ProviderResponse(text=None, finish_reason="SAFETY"),
+        ]
+    )
+
+    reply = await run_agent_turn(
+        session=session,
+        user_id=user_id,
+        user_text="اعمل عادة قراءة",
+        provider=provider,
+    )
+
+    assert reply == FALLBACK_SAFETY
+    assert await HabitRepository(session).get_user_habits(user_id, active_only=False) == []
+    assert await MessageRepository(session).get_recent_messages(user_id, limit=20) == []
+
+
+@pytest.mark.asyncio
+async def test_max_tokens_rolls_back_and_returns_fallback(session: AsyncSession):
+    user = await UserRepository(session).create("20002", timezone="Africa/Cairo")
+    await session.commit()
+    user_id = user.id
+
+    provider = FakeProvider(
+        [
+            ProviderResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="create_habit",
+                        arguments={
+                            "name": "مشي",
+                            "target_value": 30,
+                            "unit": "دقيقة",
+                            "frequency": {"type": "daily"},
+                            "habit_type": {"kind": "build"},
+                        },
+                        call_id="call-max-1",
+                    )
+                ]
+            ),
+            ProviderResponse(text="partial cut off", finish_reason="MAX_TOKENS"),
+        ]
+    )
+
+    reply = await run_agent_turn(
+        session=session,
+        user_id=user_id,
+        user_text="اعمل عادة مشي",
+        provider=provider,
+    )
+
+    assert reply == FALLBACK_MAX_TOKENS
+    assert await HabitRepository(session).get_user_habits(user_id, active_only=False) == []
+    assert await MessageRepository(session).get_recent_messages(user_id, limit=20) == []
+
+
+@pytest.mark.asyncio
+async def test_empty_response_returns_fallback(session: AsyncSession):
+    user = await UserRepository(session).create("20003", timezone="Africa/Cairo")
+    await session.commit()
+
+    provider = FakeProvider([ProviderResponse(text="   ", finish_reason="STOP")])
+    reply = await run_agent_turn(
+        session=session,
+        user_id=user.id,
+        user_text="ازيك؟",
+        provider=provider,
+    )
+
+    assert reply == FALLBACK_EMPTY_RESPONSE
+
+
+@pytest.mark.asyncio
+async def test_generic_provider_error_rolls_back_and_returns_fallback(session: AsyncSession):
+    user = await UserRepository(session).create("20004", timezone="Africa/Cairo")
+    await session.commit()
+    user_id = user.id
+
+    class _CreateThenBoomProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(self, messages, tools=(), system_prompt=None) -> ProviderResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return ProviderResponse(
+                    tool_calls=[
+                        ToolCall(
+                            name="create_habit",
+                            arguments={
+                                "name": "سباحة",
+                                "target_value": 1,
+                                "unit": "ساعة",
+                                "frequency": {"type": "daily"},
+                                "habit_type": {"kind": "build"},
+                            },
+                            call_id="call-boom-1",
+                        )
+                    ]
+                )
+            raise RuntimeError("unexpected upstream failure")
+
+    reply = await run_agent_turn(
+        session=session,
+        user_id=user_id,
+        user_text="اعمل عادة سباحة",
+        provider=_CreateThenBoomProvider(),
+    )
+
+    assert reply == FALLBACK_PROVIDER_ERROR
+    assert await HabitRepository(session).get_user_habits(user_id, active_only=False) == []
+    assert await MessageRepository(session).get_recent_messages(user_id, limit=20) == []
+
+
+@pytest.mark.asyncio
+async def test_iteration_cap_keeps_last_partial_text(session: AsyncSession):
+    user = await UserRepository(session).create("20005", timezone="Africa/Cairo")
+    await session.commit()
+
+    responses = [
+        ProviderResponse(
+            text="براجع عاداتك دلوقتي..." if i == 2 else None,
+            tool_calls=[ToolCall(name="list_habits", arguments={}, call_id=f"cap-{i}")],
+        )
+        for i in range(MAX_TOOL_ITERATIONS + 2)
+    ]
+    provider = FakeProvider(responses)
+
+    reply = await run_agent_turn(
+        session=session,
+        user_id=user.id,
+        user_text="وريني عاداتي",
+        provider=provider,
+    )
+
+    assert len(provider.calls) == MAX_TOOL_ITERATIONS
+    assert reply == "براجع عاداتك دلوقتي..."
+    assert reply != FALLBACK_ITERATION_CAP
+
+
+@pytest.mark.asyncio
+async def test_db_session_middleware_rolls_back_and_closes_on_error():
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.rolled_back = False
+            self.closed = False
+
+        async def rollback(self) -> None:
+            self.rolled_back = True
+
+        async def close(self) -> None:
+            self.closed = True
+
+    fake_session = _FakeSession()
+    middleware = DbSessionMiddleware(session_factory=lambda: fake_session)  # type: ignore[arg-type]
+
+    async def failing_handler(event, data):
+        assert data["session"] is fake_session
+        raise RuntimeError("handler exploded")
+
+    with pytest.raises(RuntimeError, match="handler exploded"):
+        await middleware(failing_handler, _FakeTelegramMessage(chat_id=999), {})
+
+    assert fake_session.rolled_back is True
+    assert fake_session.closed is True
