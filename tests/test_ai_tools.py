@@ -739,3 +739,54 @@ async def test_concurrent_tool_execution_on_shared_session(session: AsyncSession
         user_id=user.id,
     )
     assert progress["total_achieved"] == 10
+
+
+def test_gemini_thought_signature_round_trip():
+    raw_response = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                finish_reason=types.FinishReason.STOP,
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(thought=True, text="internal reasoning"),
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="log_habit",
+                                args={"habit_name": "قراءة", "achieved_value": 10},
+                                id="call-sig-1",
+                            ),
+                            thought_signature=b"sig-123",
+                        ),
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                name="list_habits",
+                                args={},
+                                id="call-nosig-2",
+                            ),
+                        ),
+                    ],
+                ),
+            )
+        ]
+    )
+
+    parsed = _parse_gemini_response(raw_response)
+    assert parsed.text is None
+    assert len(parsed.tool_calls) == 2
+    assert parsed.tool_calls[0].call_id == "call-sig-1"
+    assert parsed.tool_calls[0].thought_signature == b"sig-123"
+    assert parsed.tool_calls[1].call_id == "call-nosig-2"
+    assert parsed.tool_calls[1].thought_signature is None
+
+    contents = _to_gemini_contents([ChatMessage(role="assistant", tool_calls=parsed.tool_calls)])
+    assert len(contents) == 1
+    assert contents[0].role == "model"
+    assert contents[0].parts is not None
+    assert len(contents[0].parts) == 2
+    assert contents[0].parts[0].function_call is not None
+    assert contents[0].parts[0].function_call.name == "log_habit"
+    assert contents[0].parts[0].thought_signature == b"sig-123"
+    assert contents[0].parts[1].function_call is not None
+    assert contents[0].parts[1].function_call.name == "list_habits"
+    assert contents[0].parts[1].thought_signature is None
