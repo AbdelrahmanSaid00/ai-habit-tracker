@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     DATABASE_URL: str = ""
     GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     TELEGRAM_BOT_TOKEN: str | None = None
     ALLOWED_CHAT_IDS: str = ""
 
