@@ -790,3 +790,22 @@ def test_gemini_thought_signature_round_trip():
     assert contents[0].parts[1].function_call is not None
     assert contents[0].parts[1].function_call.name == "list_habits"
     assert contents[0].parts[1].thought_signature is None
+
+
+def test_default_provider_uses_configured_model(monkeypatch: pytest.MonkeyPatch):
+    import ai.provider as provider_module
+    from config import settings
+
+    captured: dict[str, str | None] = {}
+
+    class _CapturingProvider:
+        def __init__(self, api_key=None, model=None) -> None:
+            captured["model"] = model
+
+    monkeypatch.setattr(provider_module, "GeminiProvider", _CapturingProvider)
+    monkeypatch.setattr(provider_module, "_default_provider", None)
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-test-model")
+
+    provider_module._get_default_provider()
+
+    assert captured["model"] == "gemini-test-model"

@@ -1,6 +1,6 @@
 # AI Habit Tracker Bot
 
-An asynchronous Telegram habit-tracking bot powered by **aiogram**, **Google Gemini (`gemini-2.5-flash`)**, and **async SQLAlchemy + Alembic**. Users can create habits, log daily progress, and review their history through natural multilingual conversation (including Egyptian Arabic) without rigid slash commands.
+An asynchronous Telegram habit-tracking bot powered by **aiogram**, **Google Gemini (`gemini-3.5-flash-lite`, configurable via `GEMINI_MODEL`)**, and **async SQLAlchemy + Alembic**. Users can create habits, log daily progress, and review their history through natural multilingual conversation (including Egyptian Arabic) without rigid slash commands.
 
 ## Features
 
@@ -43,6 +43,7 @@ An asynchronous Telegram habit-tracking bot powered by **aiogram**, **Google Gem
    | --- | --- | --- |
    | `DATABASE_URL` | Yes | Async SQLAlchemy URL (e.g. `sqlite+aiosqlite:///./habit_tracker.db`) |
    | `GEMINI_API_KEY` | Yes | Google Gemini API key |
+| `GEMINI_MODEL` | No | Gemini model name (default `gemini-3.5-flash-lite`) |
    | `TELEGRAM_BOT_TOKEN` | Yes | Telegram bot token from `@BotFather` |
    | `ALLOWED_CHAT_IDS` | No | Comma-separated Telegram chat IDs; leave empty to allow everyone |
 

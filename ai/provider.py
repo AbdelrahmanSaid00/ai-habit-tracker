@@ -15,7 +15,7 @@ else:
         genai = None
         types = None
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def _require_genai() -> None:
@@ -326,7 +326,9 @@ def _get_default_provider() -> GeminiProvider:
     """Lazily initialize and cache the default GeminiProvider singleton."""
     global _default_provider
     if _default_provider is None:
-        _default_provider = GeminiProvider()
+        from config import settings
+
+        _default_provider = GeminiProvider(model=settings.GEMINI_MODEL)
     return _default_provider
 
 
